@@ -8,6 +8,9 @@
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
     <link rel="apple-touch-icon" href="./icon-192.png">
     <meta name="theme-color" content="#121212">
+    <link rel="preconnect" href="https://script.google.com">
+    <link rel="preconnect" href="https://script.googleusercontent.com">
+    <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
     <style>
         :root {
             --bg-color: #121212;
@@ -198,6 +201,7 @@
 
         <div class="card">
             <h3>Daftar Kegiatan</h3>
+            <div id="homeSyncStatus" role="status" style="font-size:0.8rem; color:#aaa; margin-bottom:5px;"></div>
             <div id="kegiatanList">Belum ada kegiatan.</div>
         </div>
         
@@ -271,9 +275,33 @@
 </div>
 
 <!-- SheetJS & SheetJS-Style untuk Border, Alignment, dan Background Warna Sel Penuh -->
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script>
+    // Library Excel dimuat saat diperlukan, bukan sebelum login.
+    const excelLoads = {};
+    function loadExcelLibrary(name) {
+        if (window[name]) return Promise.resolve(window[name]);
+        if (excelLoads[name]) return excelLoads[name];
+        const urls = {
+            XLSX: "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js",
+            ExcelJS: "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"
+        };
+        excelLoads[name] = new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = urls[name];
+            script.async = true;
+            script.onload = () => window[name] ? resolve(window[name]) : reject(new Error("Library Excel tidak tersedia"));
+            script.onerror = () => { script.remove(); reject(new Error("Library Excel gagal dimuat. Periksa internet dan coba lagi.")); };
+            document.head.appendChild(script);
+        }).catch(err => { delete excelLoads[name]; throw err; });
+        return excelLoads[name];
+    }
+
+    // Alias tampilan saja: kode asli server tetap dipakai untuk request dan ID.
+    function labelKode(kode) {
+        const k = String(kode || "").trim();
+        return k.toUpperCase() === "SMJ" || k.toUpperCase() === "SMJR" ? "SMJR" : k;
+    }
+    let requestVersion = 0;
     let appData = {
         url: localStorage.getItem("mcu_url") || "https://script.google.com/macros/s/AKfycbxvKfpvDrlunxxrDcV2VvOKBFzDxDprL8mFvsucx0PgM6-lnSRDE5TRKSjOemSG85HwNw/exec",
         pin: localStorage.getItem("mcu_pin") || "",
@@ -289,14 +317,14 @@
         if (el && !el.value) el.value = iso;
     }
 
-    window.onload = function() {
+    function startMcu() {
         setTanggalHariIni();
         if (appData.pin) {
             document.getElementById("inputPin").value = appData.pin;
             document.getElementById("inputUrl").value = appData.url;
             handleLogin(true);
         }
-    };
+    }
 
     function showLoading(show, text = "Memproses Server...") {
         let el = document.getElementById("loading");
@@ -304,19 +332,22 @@
         el.classList.toggle("hidden", !show);
     }
 
-    async function callBackend(fn, args = [], senyap = false) {
-        showLoading(true, "Menghubungkan ke Server...");
+    async function callBackend(fn, args = [], senyap = false, background = false) {
+        if (!background) {
+            requestVersion++;
+            showLoading(true, "Menghubungkan ke Server...");
+        }
         try {
             let res = await fetch(appData.url, {
                 method: "POST",
                 body: JSON.stringify({ pin: appData.pin, fn: fn, args: args })
             });
             let json = await res.json();
-            showLoading(false);
+            if (!background) showLoading(false);
             if (!json.ok) throw new Error(json.error || "Kesalahan server");
             return json.data;
         } catch (err) {
-            showLoading(false);
+            if (!background) showLoading(false);
             if (!senyap) alert("Error: " + err.message);
             throw err;
         }
@@ -337,16 +368,8 @@
             localStorage.setItem("mcu_pin", appData.pin);
             localStorage.setItem("mcu_url", appData.url);
 
-            let sel = document.getElementById("selectPt");
-            sel.innerHTML = "";
-            (home.pt || []).forEach(p => {
-                let opt = document.createElement("option");
-                opt.value = p.kode;
-                opt.textContent = p.kode;
-                sel.appendChild(opt);
-            });
-
-            renderKegiatanList(home.keg || []);
+            applyHome(home);
+            document.getElementById("homeSyncStatus").textContent = "";
 
             document.getElementById("loginSection").classList.add("hidden");
             document.getElementById("homeSection").classList.remove("hidden");
@@ -355,7 +378,55 @@
         }
     }
 
+    function applyHome(home) {
+        appData.home = home;
+        const sel = document.getElementById("selectPt");
+        const selected = sel.value;
+        sel.innerHTML = "";
+        (home.pt || []).forEach(p => {
+            const opt = document.createElement("option");
+            opt.value = p.kode;
+            opt.textContent = labelKode(p.kode);
+            sel.appendChild(opt);
+        });
+        const options = Array.from(sel.options);
+        const match = options.find(o => o.value === selected) ||
+            (selected && options.find(o => labelKode(o.value) === labelKode(selected)));
+        if (match) sel.value = match.value;
+        renderKegiatanList(home.keg || []);
+    }
+
+    async function refreshHome() {
+        const version = ++requestVersion;
+        const status = document.getElementById("homeSyncStatus");
+        status.dataset.version = String(version);
+        status.textContent = "Memperbarui daftar kegiatan...";
+        try {
+            const home = await callBackend("getHome", [], true, true);
+            if (version !== requestVersion || !appData.pin) return;
+            applyHome(home);
+            status.textContent = "";
+        } catch (err) {
+            if (version !== requestVersion || !appData.pin) return;
+            status.textContent = "Daftar belum diperbarui. ";
+            const retry = document.createElement("button");
+            retry.type = "button";
+            retry.className = "secondary";
+            retry.style.cssText = "width:auto; padding:4px 8px; margin:0;";
+            retry.textContent = "Coba lagi";
+            retry.onclick = refreshHome;
+            status.appendChild(retry);
+        } finally {
+            if (version !== requestVersion && status.textContent === "Memperbarui daftar kegiatan...") {
+                // Jangan menghapus status refresh yang lebih baru.
+                if (status.dataset.version === String(version)) status.textContent = "Daftar akan diperbarui saat kembali.";
+            }
+        }
+    }
+
     function handleLogout() {
+        requestVersion++;
+        appData.home = null;
         localStorage.removeItem("mcu_pin");
         appData.pin = "";
         appData.activeKegiatan = null;
@@ -375,7 +446,7 @@
             let statusLbl = g.status === "DRAFT" ? "Draft" : "Ditutup";
             let box = document.createElement("div");
             box.style.cssText = "display:flex; justify-content:space-between; align-items:center; background:#252525; padding:8px; border-radius:6px; margin-bottom:5px;";
-            box.innerHTML = `<span><b>${g.kode}</b> · ${g.tgl}</span> <button style="width:auto; padding:4px 10px;" onclick="openKegiatan('${g.id}')">Buka (${statusLbl})</button>`;
+            box.innerHTML = `<span><b>${labelKode(g.kode)}</b> · ${g.tgl}</span> <button style="width:auto; padding:4px 10px;" onclick="openKegiatan('${g.id}')">Buka (${statusLbl})</button>`;
             div.appendChild(box);
         });
     }
@@ -389,10 +460,20 @@
     }
 
     function backToHome() {
+        // Perbarui ringkasan lokal dari detail yang baru saja diterima server.
+        const k = appData.activeKegiatan;
+        if (k && appData.home) {
+            const rows = appData.home.keg || (appData.home.keg = []);
+            const existing = rows.find(g => g.id === k.id);
+            const summary = { id:k.id, kode:k.kode, tgl:k.tgl, status:k.status };
+            if (existing) Object.assign(existing, summary);
+            else rows.unshift(summary);
+            renderKegiatanList(rows);
+        }
         appData.activeKegiatan = null;
         document.getElementById("detailSection").classList.add("hidden");
         document.getElementById("homeSection").classList.remove("hidden");
-        handleLogin(true);
+        refreshHome();
     }
 
     // Membaca file Excel dari input. Kalau hasilnya kosong (sering terjadi di HP saat file
@@ -435,6 +516,7 @@
         let kb = file ? Math.round(file.size / 1024) : 0;
         let r = e && e.rincian ? ` [${e.rincian}]` : "";
         if (file && file.size === 0) return "File kosong (0 KB), kemungkinan file dari WA belum selesai diunduh.";
+        if (m.includes("Library Excel")) return m;
         if (m === "FILE_RUSAK") return "File bukan Excel yang valid atau diberi password." + r;
         return `Isi file belum terbaca (ukuran file ${kb} KB).` + r;
     }
@@ -455,6 +537,7 @@
     }
 
     async function bacaFileExcel(file) {
+        await loadExcelLibrary("XLSX");
         let skipRegex = /^(PENDAFTARAN|HADIR|TIDAK HADIR|MCU KLINIK JEPARA|DATA MENTAH|MAILINGS)$/i;
         let diag = [];
         let buf = await bacaIsiFile(file, diag);
@@ -651,7 +734,7 @@
     function renderDetailKegiatan() {
         let K = appData.activeKegiatan;
         let isClosed = K.status === 'DITUTUP';
-        document.getElementById("detailTitle").textContent = `${K.kode} · ${K.tgl} ${isClosed ? '(Ditutup)' : ''}`;
+        document.getElementById("detailTitle").textContent = `${labelKode(K.kode)} · ${K.tgl} ${isClosed ? '(Ditutup)' : ''}`;
         
         document.getElementById("statTotal").textContent = K.rows.length;
         document.getElementById("statHadir").textContent = K.rows.filter(p => p.hadir).length;
@@ -685,11 +768,11 @@
         return v;
     }
 
-    // Format tanggal: SMJ = BLN-TGL-THN (sesuai contoh), PWJ = THN-BLN-TGL
-    function fmtTglOut(t, isSMJ) {
+    // Format tanggal: SMJR = BLN-TGL-THN (sesuai contoh), PWJ = THN-BLN-TGL
+    function fmtTglOut(t, isSMJR) {
         let m = String(t || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
         if (!m) return t || "";
-        return isSMJ ? `${m[2]}-${m[3]}-${m[1]}` : `${m[1]}-${m[2]}-${m[3]}`;
+        return isSMJR ? `${m[2]}-${m[3]}-${m[1]}` : `${m[1]}-${m[2]}-${m[3]}`;
     }
 
     function downloadBuffer(buf, name) {
@@ -709,15 +792,20 @@
         let K = appData.activeKegiatan;
         if (!K || !K.rows) return;
 
-        let kodePt = String(K.kode || "").toUpperCase();
-        let isSMJ = kodePt.includes("SMJ");
-        let headers = isSMJ
+        // Tetap mendukung kode historis SMJ dan kode baru SMJR.
+        let kodePt = labelKode(K.kode).toUpperCase();
+        let isSMJR = kodePt.includes("SMJ");
+        showLoading(true, "Menyiapkan ekspor Excel...");
+        try { await loadExcelLibrary("ExcelJS"); }
+        catch (err) { alert(err.message); return; }
+        finally { showLoading(false); }
+        let headers = isSMJR
             ? ['NO', 'NO RM', 'NAMA', 'JK', 'TANGGAL LAHIR (BLN-TGL-THN)', 'USIA', 'NO KTP', 'NO HP', 'JENIS MCU', 'TTD', 'HAID/HAMIL']
             : ['NO', 'NO RM', 'NAMA', 'NO. URUT MCU', 'BAGIAN', 'JABATAN', 'TEMPAT LAHIR', 'TANGGAL LAHIR', 'USIA', 'JENIS KELAMIN', 'NO HP', 'NO. KTP', 'TTD', 'HAID/HAMIL'];
         let nCols = headers.length;
         let namaCol = 3; // kolom NAMA (1-based)
-        let judul = isSMJ ? "DAFTAR HADIR MEDICAL CHECK UP PT SAMI JEPARA FACTORY" : "DAFTAR HADIR MEDICAL CHECK UP PT PARKLAND WORLD INDONESIA";
-        let colWidths = isSMJ
+        let judul = isSMJR ? "DAFTAR HADIR MEDICAL CHECK UP PT SAMI JEPARA FACTORY" : "DAFTAR HADIR MEDICAL CHECK UP PT PARKLAND WORLD INDONESIA";
+        let colWidths = isSMJR
             ? [5.75, 17.63, 28.88, 7, 15.13, 7, 18.88, 15.13, 13.88, 10.13, 13.88]
             : [5.75, 17.63, 28.88, 12.63, 16.38, 10, 15.13, 11, 7, 13.88, 15.13, 18.88, 10.13, 13.88];
 
@@ -727,7 +815,7 @@
 
         function rowValues(p) {
             let jkFull = String(p.jk || "").toUpperCase();
-            if (isSMJ) {
+            if (isSMJR) {
                 return [p.no, p.rm, p.nama, jkFull, fmtTglOut(p.tgl, true), p.usia, p.nik, p.hp, p.jenis, p.no, fmtHaid(p.haid)];
             }
             let urut = p.urut;
@@ -838,7 +926,7 @@
         buildSheet("TIDAK HADIR", K.rows.filter(p => !p.hadir));
 
         let buf = await wb.xlsx.writeBuffer();
-        downloadBuffer(buf, `MCU_${K.kode}_${K.tgl}.xlsx`);
+        downloadBuffer(buf, `MCU_${labelKode(K.kode)}_${K.tgl}.xlsx`);
     }
 
     // LIVE SEARCH INSTAN DENGAN FULL BLOK WARNA BACKGROUND CARD
@@ -1118,14 +1206,24 @@
         if (!confirm("Yakin ingin menghapus data MCU ini?")) return;
         let K = appData.activeKegiatan;
         await callBackend("resetKegiatan", [K.id]);
+        if (appData.home) {
+            appData.home.keg = (appData.home.keg || []).filter(g => g.id !== K.id);
+            renderKegiatanList(appData.home.keg);
+        }
+        appData.activeKegiatan = null;
         backToHome();
     }
 
     async function resetAllData() {
         if (!confirm("Yakin ingin mereset SELURUH data?")) return;
         await callBackend("resetSemua");
+        if (appData.home) {
+            appData.home.keg = [];
+            renderKegiatanList([]);
+        }
         handleLogin(true);
     }
+    startMcu();
 </script>
 <script>
 (function () {
